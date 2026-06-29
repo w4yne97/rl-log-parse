@@ -1,4 +1,5 @@
 __pycache__/
 *.pyc
 work-test-output/
+analysis_outputs/
 .DS_Store

@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Analyze Pangu-Coder / agentic RL step logs.
 
 The parser is intentionally conservative: final reward and final exit_reason are
@@ -1217,6 +1217,173 @@ def plot_pass_k_distribution(rows: list[dict[str, Any]], output_path: Path, max_
     fig.savefig(output_path, dpi=180, bbox_inches="tight")
     plt.close(fig)
 
+
+def _format_report_value(value: Any) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return str(value)
+
+
+def _html_cell(value: Any, tag: str = "td") -> str:
+    return f"<{tag}>{html.escape(_format_report_value(value))}</{tag}>"
+
+
+def _html_table(rows: list[dict[str, Any]], columns: list[tuple[str, str]], empty_message: str) -> str:
+    if not rows:
+        return f'<p class="muted">{html.escape(empty_message)}</p>'
+    header = "".join(_html_cell(label, "th") for _, label in columns)
+    body_rows = []
+    for row in rows:
+        cells = "".join(_html_cell(row.get(key)) for key, _ in columns)
+        body_rows.append(f"<tr>{cells}</tr>")
+    return "<div class=\"table-wrap\"><table><thead><tr>" + header + "</tr></thead><tbody>" + "".join(body_rows) + "</tbody></table></div>"
+
+
+def _relative_report_link(report_path: Path, artifact: str | None) -> str | None:
+    if not artifact:
+        return None
+    artifact_path = Path(artifact)
+    try:
+        return artifact_path.resolve().relative_to(report_path.parent.resolve()).as_posix()
+    except ValueError:
+        return artifact_path.as_posix()
+
+
+def _chart_html(report_path: Path, plot_path_text: str | None) -> str:
+    if not plot_path_text:
+        return '<p class="muted">No chart path was requested. Pass <code>--plot-output report.svg</code> to include the pass-count chart.</p>'
+    plot_path = Path(plot_path_text)
+    if plot_path.suffix.lower() == ".svg" and plot_path.exists():
+        return '<div class="chart-inline">' + plot_path.read_text(encoding="utf-8", errors="replace") + "</div>"
+    link = _relative_report_link(report_path, plot_path_text) or plot_path_text
+    return f'<img class="chart-img" src="{html.escape(link)}" alt="Pass-count chart">'
+
+
+def write_html_report(payload: dict[str, Any], report_path: Path, max_k: int) -> None:
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    rows = payload.get("rows", [])
+    error_monitor = payload.get("error_monitor") or {}
+    error_rows = error_monitor.get("rows", [])
+    api_codes = list(error_monitor.get("api_codes", []))
+
+    complete_steps = sum(1 for row in rows if row.get("complete_step"))
+    partial_steps = len(rows) - complete_steps
+    total_rewards = sum(int(row.get("task_result_count") or 0) for row in rows)
+    total_passed = sum(int(row.get("reward_1") or 0) for row in rows)
+    overall_reward_mean = None if total_rewards == 0 else total_passed / total_rewards
+
+    pass_columns = [
+        ("step", "step"),
+        ("reward_1", "reward_1"),
+        ("reward_mean", "reward_mean"),
+        ("metric_mean", "metric_mean"),
+        ("task_result_count", "results"),
+        ("unique_instance_count", "instances"),
+        ("missing_reward_instance_count", "missing"),
+        ("incomplete_instance_count", "incomplete"),
+        ("overflow_instance_count", "overflow"),
+        ("complete_step", "complete"),
+    ] + [(f"C={k}", f"C={k}") for k in range(max_k + 1)]
+
+    normalized_error_rows = []
+    for row in error_rows:
+        out = dict(row)
+        api_errors = row.get("api_errors") or {}
+        for code in api_codes:
+            out[f"api_{code}"] = api_errors.get(code, 0)
+        normalized_error_rows.append(out)
+    error_columns = [
+        ("step", "step"),
+        ("reward_mean", "reward_mean"),
+    ] + [(f"api_{code}", f"api_{code}") for code in api_codes] + [
+        ("judge_calls", "judge_calls"),
+        ("judge_errors", "judge_errors"),
+        ("judge_json_errors", "judge_json_errors"),
+        ("judge_fallbacks", "judge_fallbacks"),
+        ("judge_failures", "judge_failures"),
+        ("total_errors", "total_errors"),
+    ]
+
+    artifact_links = []
+    for label, key in (("CSV", "csv"), ("Plot", "plot")):
+        link = _relative_report_link(report_path, payload.get(key))
+        if link:
+            artifact_links.append(f'<a href="{html.escape(link)}">{html.escape(label)}</a>')
+    artifacts_html = " | ".join(artifact_links) if artifact_links else '<span class="muted">No external artifacts requested.</span>'
+
+    html_text = f'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RL Log Analysis Report</title>
+<style>
+:root {{ color-scheme: light; --bg: #f6f7f9; --panel: #ffffff; --ink: #18202f; --muted: #667085; --line: #d9dee8; --accent: #1f7a8c; --warn: #b45309; }}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; color: var(--ink); background: var(--bg); }}
+main {{ max-width: 1440px; margin: 0 auto; padding: 28px; }}
+h1 {{ margin: 0 0 6px; font-size: 28px; font-weight: 700; letter-spacing: 0; }}
+h2 {{ margin: 0 0 14px; font-size: 18px; letter-spacing: 0; }}
+section {{ margin-top: 22px; padding: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }}
+.summary-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 12px; margin-top: 18px; }}
+.metric {{ padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: #fbfcfe; }}
+.metric .label {{ color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }}
+.metric .value {{ margin-top: 5px; font-size: 23px; font-weight: 700; }}
+.table-wrap {{ width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }}
+table {{ width: 100%; border-collapse: collapse; min-width: 980px; }}
+th, td {{ padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }}
+th:first-child, td:first-child {{ text-align: left; position: sticky; left: 0; background: inherit; }}
+th {{ background: #eef2f6; color: #344054; font-size: 12px; font-weight: 700; }}
+tbody tr:nth-child(even) {{ background: #fbfcfe; }}
+.muted {{ color: var(--muted); }}
+.links {{ margin-top: 10px; }}
+a {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
+.chart-inline {{ width: 100%; overflow-x: auto; }}
+.chart-inline svg {{ max-width: 100%; height: auto; }}
+.chart-img {{ max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; }}
+code {{ padding: 1px 4px; border-radius: 4px; background: #eef2f6; }}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>RL Log Analysis Report</h1>
+<div class="muted">{html.escape(str(payload.get("step_min")))} to {html.escape(str(payload.get("step_max")))} - generated from training reward logs</div>
+<div class="links">Artifacts: {artifacts_html}</div>
+</header>
+<section>
+<h2>Training Summary</h2>
+<div class="summary-grid">
+<div class="metric"><div class="label">steps</div><div class="value">{_format_report_value(payload.get("steps"))}</div></div>
+<div class="metric"><div class="label">step range</div><div class="value">{_format_report_value(payload.get("step_min"))}-{_format_report_value(payload.get("step_max"))}</div></div>
+<div class="metric"><div class="label">complete steps</div><div class="value">{complete_steps}</div></div>
+<div class="metric"><div class="label">partial steps</div><div class="value">{partial_steps}</div></div>
+<div class="metric"><div class="label">reward=1</div><div class="value">{total_passed}</div></div>
+<div class="metric"><div class="label">reward mean</div><div class="value">{_format_report_value(overall_reward_mean)}</div></div>
+</div>
+</section>
+<section>
+<h2>Pass-Count Chart</h2>
+{_chart_html(report_path, payload.get("plot"))}
+</section>
+<section>
+<h2>Pass-Count Distribution</h2>
+{_html_table(rows, pass_columns, "No pass-count rows were parsed.")}
+</section>
+<section>
+<h2>Per-Step Error Monitor</h2>
+{_html_table(normalized_error_rows, error_columns, "Run with --include-errors to add API and judge error monitoring.")}
+</section>
+</main>
+</body>
+</html>
+'''
+    report_path.write_text(html_text, encoding="utf-8")
+
 def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
     reward_counts = collections.Counter(str(r["reward"]) for r in records)
     raw_exit_counts = collections.Counter(r["exit_reason"] for r in records)
@@ -1377,6 +1544,7 @@ def main() -> None:
     ap.add_argument("--pass-k-csv", type=Path, help="CSV path for train pass-count diagnostics.")
     ap.add_argument("--pass-k-mode", choices=("auto", "verl", "timely"), default="auto", help="Training step-boundary parser.")
     ap.add_argument("--include-errors", action="store_true", help="Add per-step API and judge error monitoring to the JSON output.")
+    ap.add_argument("--report-html", type=Path, help="HTML path for a human-readable report with summary, chart, and tables.")
     args = ap.parse_args()
 
     rows = pass_k_distribution_rows(args.log_path, max_k=args.pass_k_max, mode=args.pass_k_mode)
@@ -1395,10 +1563,13 @@ def main() -> None:
         "step_max": max(row["step"] for row in rows),
         "csv": str(args.pass_k_csv) if args.pass_k_csv else None,
         "plot": str(args.plot_output) if args.plot_output else None,
+        "report_html": str(args.report_html) if args.report_html else None,
         "rows": rows,
     }
     if args.include_errors:
         payload["error_monitor"] = analyze_error_monitor(args.log_path)
+    if args.report_html:
+        write_html_report(payload, args.report_html, args.pass_k_max)
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 

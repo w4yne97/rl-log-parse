@@ -84,6 +84,50 @@ class TrainSummaryCliTest(unittest.TestCase):
         self.assertEqual(row["judge_calls"], 1)
         self.assertEqual(row["total_errors"], 7)
 
+    def test_report_html_writes_human_readable_tables(self):
+        tmp_dir = ROOT / "work-test-output" / self._testMethodName
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        log_path = tmp_dir / "timely-step1-errors.log"
+        report_path = tmp_dir / "report.html"
+        log_path.write_text(
+            "\n".join(
+                [
+                    "2026-06-28 10:00:00,000|INFO|runner|trajectory_id='traj-1a' instance_id='owner__repo-1'",
+                    "2026-06-28 10:00:01,000|ERROR|agent|[retry 1/3] LLM API error 500",
+                    "2026-06-28 10:00:02,000|ERROR|agent|[repeated 2x across cluster] LLM API error 502",
+                    "2026-06-28 10:00:03,000|ERROR|judge|[judge] Error: Traceback",
+                    "2026-06-28 10:00:04,000|INFO|reward|Reward 统计: dataset=swerebench, scaffold=openhands_sdk, R=1.0(ok)=1['(traj-1a,1/1)'], R=0.0(fail)=0[]",
+                    "2026-06-28 10:00:05,000|INFO|metrics|step:1 - train/timely/reward/mean:1.0 training/global_step:1",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                str(log_path),
+                "--include-errors",
+                "--report-html",
+                str(report_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["report_html"], str(report_path))
+        html = report_path.read_text(encoding="utf-8")
+        self.assertIn("<title>RL Log Analysis Report</title>", html)
+        self.assertIn("Training Summary", html)
+        self.assertIn("Pass-Count Distribution", html)
+        self.assertIn("Per-Step Error Monitor", html)
+        self.assertIn("<td>1</td>", html)
+        self.assertIn("<td>1.000</td>", html)
+        self.assertIn("api_500", html)
+        self.assertIn("api_502", html)
 
 if __name__ == "__main__":
     unittest.main()

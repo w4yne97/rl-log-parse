@@ -25,12 +25,13 @@ Use this skill for Pangu-Coder / agentic RL **training** logs from ModelArts or 
 Use `scripts/analyze_rl_log.py`. The CLI defaults to training summary mode.
 
 ```powershell
-python C:\Users\w00932565\.codex\skills\rl-log-analysis\scripts\analyze_rl_log.py "D:\Chrome-downloads\modelarts-job.log" --pass-k-mode auto --include-errors --pass-k-csv "analysis_outputs\passk.csv" --plot-output "analysis_outputs\passk.svg"
+python C:\Users\w00932565\.codex\skills\rl-log-analysis\scripts\analyze_rl_log.py "D:\Chrome-downloads\modelarts-job.log" --pass-k-mode auto --include-errors --pass-k-csv "analysis_outputs\passk.csv" --plot-output "analysis_outputs\passk.svg" --report-html "analysis_outputs\report.html"
 ```
 
 Notes:
 
 - Prefer `.svg` for `--plot-output` in lightweight Python environments. Use `.png` only when `matplotlib` is installed.
+- Use `--report-html` for the main human-readable report; it includes summary cards, pass-count tables, error-monitor tables, and embeds the SVG chart when available.
 - `--plot-pass-k` is kept as a compatibility flag, but pass-count training summary is already the default.
 - Use `--pass-k-mode timely` when you know the log is Timely/OpenHands SDK and has no `generate_sequences` markers.
 - Use `--pass-k-max <n>` if the rollout count is not 8.
@@ -44,7 +45,7 @@ The script emits JSON with:
 - `steps`, `step_min`, `step_max`: parsed training-step coverage. Current pure-training logs commonly start at `step_min=1`.
 - `rows`: one row per step, including `reward_1`, `reward_mean`, `metric_mean`, `task_result_count`, `unique_instance_count`, `complete_step`, and buckets `C=0..C=8`.
 - `error_monitor`: present with `--include-errors`; includes per-step `api_errors`, `judge_calls`, `judge_errors`, `judge_json_errors`, `judge_fallbacks`, `judge_failures`, `total_errors`, `start_time`, and optional trailing partial errors.
-- `csv` and `plot`: written artifact paths when requested.
+- `csv`, `plot`, and `report_html`: written artifact paths when requested. `report_html` is the easiest artifact to open first for human inspection.
 
 ## Error Monitoring Semantics
 
