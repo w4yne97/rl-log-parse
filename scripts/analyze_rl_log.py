@@ -48,6 +48,17 @@ LINE_TID_PATTERNS = (
     re.compile(r"\[([0-9]+-[^\]]+)\]"),
 )
 
+RAY_REPEAT_RE = re.compile(r"\[repeated (\d+)x across cluster\]")
+RAY_PREFIX_RE = re.compile(r"^\([^)]*\)\s*")
+GLOBAL_STEP_RE = re.compile(r"training/global_step:(\d+)\b")
+API_ERROR_CODE_RE = re.compile(r"LLM API error (\d+)", re.IGNORECASE)
+ERROR_REWARD_MEAN_RE = re.compile(
+    r"(?:critic/rewards/mean|timely/reward/mean):(-?inf|nan|-?\d+(?:\.\d+)?(?:e-?\d+)?)"
+)
+WALLCLOCK_RE = re.compile(r"(?:\d{4}-\d{2}-\d{2}|\b\d{2}-\d{2})[ T-](\d{2}):(\d{2}):\d{2}")
+JSON_DECODE_RE = re.compile(r"line \d+ column \d+ \(char \d+\)")
+EXCEPTION_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*)?[A-Za-z]+(Error|Exception|Warning):")
+TRACE_FRAME_PREFIXES = ("  File ", "    ", "\t")
 CONTEXT_TOKEN_PATTERNS = (
     "context_overflow",
     "context overflow",
@@ -505,6 +516,201 @@ def _finalize_timely_pass_k_step(
     row.update(bucket_counts)
     return row
 
+
+class ErrorStepCounts:
+    __slots__ = ("api", "judge_calls", "judge_errors", "judge_json_errors", "judge_fallbacks", "judge_failures")
+
+    def __init__(self) -> None:
+        self.api: dict[str, int] = collections.defaultdict(int)
+        self.judge_calls = 0
+        self.judge_errors = 0
+        self.judge_json_errors = 0
+        self.judge_fallbacks = 0
+        self.judge_failures = 0
+
+    def merge(self, other: "ErrorStepCounts") -> None:
+        for code, count in other.api.items():
+            self.api[code] += count
+        self.judge_calls += other.judge_calls
+        self.judge_errors += other.judge_errors
+        self.judge_json_errors += other.judge_json_errors
+        self.judge_fallbacks += other.judge_fallbacks
+        self.judge_failures += other.judge_failures
+
+    def total_errors(self) -> int:
+        return sum(self.api.values()) + self.judge_errors + self.judge_fallbacks + self.judge_failures
+
+
+def repeat_multiplier(line: str) -> int:
+    match = RAY_REPEAT_RE.search(line)
+    return int(match.group(1)) if match else 1
+
+
+def strip_error_prefix(line: str) -> str:
+    return RAY_PREFIX_RE.sub("", ANSI_RE.sub("", line.rstrip("\n")))
+
+
+def is_json_exception(text: str) -> bool:
+    return "JSONDecodeError" in text or bool(JSON_DECODE_RE.search(text))
+
+
+def parse_error_reward(value: str | None) -> float | str | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def error_step_row(
+    step: int | None,
+    counts: ErrorStepCounts,
+    reward_mean: float | str | None,
+    start_time: str | None,
+    api_codes: list[str],
+    *,
+    partial: bool,
+) -> dict[str, Any]:
+    api_errors = {code: counts.api.get(code, 0) for code in api_codes if counts.api.get(code, 0)}
+    return {
+        "step": step,
+        "partial": partial,
+        "reward_mean": reward_mean,
+        "api_errors": api_errors,
+        "judge_calls": counts.judge_calls,
+        "judge_errors": counts.judge_errors,
+        "judge_json_errors": counts.judge_json_errors,
+        "judge_fallbacks": counts.judge_fallbacks,
+        "judge_failures": counts.judge_failures,
+        "total_errors": counts.total_errors(),
+        "start_time": start_time or "-",
+    }
+
+
+def analyze_error_monitor(log_path: Path) -> dict[str, Any]:
+    per_step: dict[int | None, ErrorStepCounts] = collections.defaultdict(ErrorStepCounts)
+    reward_mean_by_step: dict[int, float | str | None] = {}
+    start_time_by_step: dict[int | None, str] = {}
+    seen_steps: list[int] = []
+    api_codes: set[str] = set()
+
+    current = ErrorStepCounts()
+    current_start_time: str | None = None
+    open_tracebacks: dict[str, list[Any]] = {}
+
+    def close_traceback(pid: str) -> None:
+        multiplier, last_line = open_tracebacks.pop(pid)
+        cleaned = RAY_REPEAT_RE.sub("", str(last_line)).strip() if last_line else ""
+        if cleaned and is_json_exception(cleaned):
+            current.judge_json_errors += multiplier
+
+    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            multiplier = repeat_multiplier(raw_line)
+            line = strip_error_prefix(raw_line)
+            pid_match = re.search(r"pid=(\d+)", raw_line)
+            pid = pid_match.group(1) if pid_match else "?"
+
+            if current_start_time is None:
+                time_match = WALLCLOCK_RE.search(line)
+                if time_match:
+                    current_start_time = f"{time_match.group(1)}:{time_match.group(2)}"
+
+            for code_match in API_ERROR_CODE_RE.finditer(line):
+                code = code_match.group(1)
+                api_codes.add(code)
+                current.api[code] += multiplier
+
+            if "[judge] Error: Traceback" in line:
+                current.judge_errors += multiplier
+                open_tracebacks[pid] = [multiplier, ""]
+            elif pid in open_tracebacks:
+                stripped = line.strip()
+                if stripped == "" or "|INFO|" in line or "|ERROR|" in line or "|WARNING|" in line:
+                    close_traceback(pid)
+                else:
+                    candidate = line.rstrip("\n")
+                    if (
+                        not candidate.startswith(TRACE_FRAME_PREFIXES)
+                        and not re.match(r"^[~^ ]+$", candidate)
+                        and "During handling" not in candidate
+                        and "The above exception" not in candidate
+                        and EXCEPTION_LINE_RE.match(candidate)
+                    ):
+                        open_tracebacks[pid][1] = RAY_REPEAT_RE.sub("", candidate).strip()
+
+            if "Fall back to yibuapi" in line:
+                current.judge_fallbacks += multiplier
+            if "[judge] Result" in line:
+                current.judge_calls += multiplier
+                if "'judge_succeed': False" in line:
+                    current.judge_failures += multiplier
+
+            step_match = GLOBAL_STEP_RE.search(line)
+            if step_match:
+                step = int(step_match.group(1))
+                reward_match = ERROR_REWARD_MEAN_RE.search(line)
+                if reward_match:
+                    reward_mean_by_step[step] = parse_error_reward(reward_match.group(1))
+                per_step[step].merge(current)
+                start_time_by_step[step] = current_start_time or "-"
+                seen_steps.append(step)
+                current = ErrorStepCounts()
+                current_start_time = None
+
+    for pid in list(open_tracebacks):
+        close_traceback(pid)
+
+    if current.total_errors():
+        per_step[None].merge(current)
+        start_time_by_step[None] = current_start_time or "-"
+
+    steps = sorted(set(seen_steps))
+    ordered_codes = sorted(api_codes, key=int)
+    rows = [
+        error_step_row(
+            step,
+            per_step[step],
+            reward_mean_by_step.get(step),
+            start_time_by_step.get(step),
+            ordered_codes,
+            partial=False,
+        )
+        for step in steps
+    ]
+
+    tail_row = None
+    if None in per_step and per_step[None].total_errors():
+        tail_row = error_step_row(
+            None,
+            per_step[None],
+            None,
+            start_time_by_step.get(None),
+            ordered_codes,
+            partial=True,
+        )
+
+    totals = ErrorStepCounts()
+    for step in steps:
+        totals.merge(per_step[step])
+    if tail_row is not None:
+        totals.merge(per_step[None])
+
+    return {
+        "api_codes": ordered_codes,
+        "steps": len(steps),
+        "step_min": steps[0] if steps else None,
+        "step_max": steps[-1] if steps else None,
+        "rows": rows,
+        "tail": tail_row,
+        "totals": error_step_row(None, totals, None, None, ordered_codes, partial=False),
+        "counting_notes": {
+            "api_errors": "Counts occurrences of 'LLM API error <code>' with Ray repeated-line expansion.",
+            "step_attribution": "Events since the previous training/global_step boundary are attributed to the completed step.",
+            "judge_errors": "judge_errors counts '[judge] Error: Traceback'; judge_json_errors is its JSONDecodeError subset.",
+        },
+    }
 
 def pass_k_distribution_rows_timely(log_path: Path, max_k: int = 8) -> list[dict[str, Any]]:
     """Parse Timely coder_black_box_wrapper logs without generate_sequences markers."""
@@ -1170,6 +1376,7 @@ def main() -> None:
     ap.add_argument("--plot-output", type=Path, help="PNG or SVG path for the pass-count chart.")
     ap.add_argument("--pass-k-csv", type=Path, help="CSV path for train pass-count diagnostics.")
     ap.add_argument("--pass-k-mode", choices=("auto", "verl", "timely"), default="auto", help="Training step-boundary parser.")
+    ap.add_argument("--include-errors", action="store_true", help="Add per-step API and judge error monitoring to the JSON output.")
     args = ap.parse_args()
 
     rows = pass_k_distribution_rows(args.log_path, max_k=args.pass_k_max, mode=args.pass_k_mode)
@@ -1181,7 +1388,7 @@ def main() -> None:
     if args.plot_output:
         plot_pass_k_distribution(rows, args.plot_output, args.pass_k_max)
 
-    print(json.dumps({
+    payload = {
         "train_summary": True,
         "steps": len(rows),
         "step_min": min(row["step"] for row in rows),
@@ -1189,7 +1396,10 @@ def main() -> None:
         "csv": str(args.pass_k_csv) if args.pass_k_csv else None,
         "plot": str(args.plot_output) if args.plot_output else None,
         "rows": rows,
-    }, ensure_ascii=False, indent=2))
+    }
+    if args.include_errors:
+        payload["error_monitor"] = analyze_error_monitor(args.log_path)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

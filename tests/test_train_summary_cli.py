@@ -1,4 +1,4 @@
-import json
+﻿import json
 import subprocess
 import sys
 import unittest
@@ -41,6 +41,48 @@ class TrainSummaryCliTest(unittest.TestCase):
         self.assertEqual(payload["rows"][0]["reward_1"], 1)
         self.assertEqual(payload["rows"][0]["reward_mean"], 0.5)
         self.assertEqual(payload["rows"][0]["C=1"], 1)
+
+    def test_include_errors_adds_step_error_monitoring(self):
+        tmp_dir = ROOT / "work-test-output" / self._testMethodName
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        log_path = tmp_dir / "timely-step1-errors.log"
+        log_path.write_text(
+            "\n".join(
+                [
+                    "2026-06-28 10:00:00,000|INFO|runner|trajectory_id='traj-1a' instance_id='owner__repo-1'",
+                    "2026-06-28 10:00:01,000|ERROR|agent|[retry 1/3] LLM API error 500",
+                    "2026-06-28 10:00:02,000|ERROR|agent|[repeated 3x across cluster] LLM API error 502",
+                    "2026-06-28 10:00:03,000|ERROR|judge|[judge] Error: Traceback",
+                    "2026-06-28 10:00:04,000|INFO|judge|Fall back to yibuapi",
+                    "2026-06-28 10:00:05,000|INFO|judge|[judge] Result {'judge_succeed': False}",
+                    "2026-06-28 10:00:06,000|INFO|reward|Reward 统计: dataset=swerebench, scaffold=openhands_sdk, R=1.0(ok)=1['(traj-1a,1/1)'], R=0.0(fail)=0[]",
+                    "2026-06-28 10:00:07,000|INFO|metrics|step:1 - train/timely/reward/mean:1.0 training/global_step:1",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), str(log_path), "--include-errors"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        payload = json.loads(result.stdout)
+        monitor = payload["error_monitor"]
+        self.assertEqual(monitor["api_codes"], ["500", "502"])
+        self.assertEqual(monitor["step_min"], 1)
+        self.assertEqual(monitor["step_max"], 1)
+        row = monitor["rows"][0]
+        self.assertEqual(row["step"], 1)
+        self.assertEqual(row["reward_mean"], 1.0)
+        self.assertEqual(row["api_errors"], {"500": 1, "502": 3})
+        self.assertEqual(row["judge_errors"], 1)
+        self.assertEqual(row["judge_fallbacks"], 1)
+        self.assertEqual(row["judge_failures"], 1)
+        self.assertEqual(row["judge_calls"], 1)
+        self.assertEqual(row["total_errors"], 7)
 
 
 if __name__ == "__main__":
