@@ -1,0 +1,3 @@
+display_name: RL Log Analysis
+short_description: Analyze Pangu-Coder RL training logs and pass-count distributions.
+default_prompt: Analyze this RL training log from step1 onward, summarize pass-count C=0..8 distribution, reward means, diagnostics, and retry/error pressure.
