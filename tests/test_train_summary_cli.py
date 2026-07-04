@@ -1,4 +1,4 @@
-﻿import json
+import json
 import subprocess
 import sys
 import unittest
@@ -84,6 +84,35 @@ class TrainSummaryCliTest(unittest.TestCase):
         self.assertEqual(row["judge_calls"], 1)
         self.assertEqual(row["total_errors"], 7)
 
+    def test_timely_training_log_groups_req_id_rewards_by_sample_id(self):
+        tmp_dir = ROOT / "work-test-output" / self._testMethodName
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        log_path = tmp_dir / "timely-step1-sample-id.log"
+        log_path.write_text(
+            "\n".join(
+                [
+                    "2026-06-28|INFO|reward|Reward 统计: dataset=swerebench, scaffold=openhands_sdk, R=1.0(ok)=1['(req-a,1/1)'], R=0.0(fail)=0[]",
+                    "2026-06-28|INFO|trainer|Refining training data of 'coder_black_box_wrapper' req_id='req-a' sample_id='sample-1' done.",
+                    "2026-06-28|INFO|reward|Reward 统计: dataset=swerebench, scaffold=openhands_sdk, R=1.0(ok)=0[], R=0.0(fail)=1['(req-b,0/1)']",
+                    "2026-06-28|INFO|trainer|Refining training data of 'coder_black_box_wrapper' req_id='req-b' sample_id='sample-1' done.",
+                    "2026-06-28|INFO|metrics|step:1 - train/timely/reward/mean:0.5",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), str(log_path), "--pass-k-max", "2"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        payload = json.loads(result.stdout)
+        row = payload["rows"][0]
+        self.assertEqual(row["unique_instance_count"], 1)
+        self.assertEqual(row["max_rollouts_seen"], 2)
+        self.assertEqual(row["C=1"], 1)
     def test_report_html_writes_human_readable_tables(self):
         tmp_dir = ROOT / "work-test-output" / self._testMethodName
         tmp_dir.mkdir(parents=True, exist_ok=True)

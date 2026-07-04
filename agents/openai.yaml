@@ -1,3 +1,3 @@
 display_name: RL Log Analysis
-short_description: Analyze RL training logs, pass-counts, and per-step errors.
-default_prompt: Analyze this RL training log from step1 onward, summarize pass-count C=0..8 distribution, reward means, diagnostics, and include per-step LLM API/judge error monitoring.
+short_description: Analyze RL training logs, pass-counts, cross-epoch trajectory changes, per-step errors, and MLflow metrics.
+default_prompt: Analyze this RL training log from step1 onward, summarize pass-count C=0..8 distribution, reward means, diagnostics, and include per-step LLM API/judge error monitoring. If repeated dataset instances appear across epochs, compare stable instance pass@8 changes, randomly sample at least 5 complete 8+8 trajectory pairs, and add step-level fail->pass/pass->fail trajectory comparisons when available. If MLflow or trajectory viewer context is available, correlate it with the log-derived report.

@@ -1,6 +1,6 @@
 # rl-log-analysis
 
-Codex skill and helper CLI for analyzing Pangu-Coder / agentic RL training logs.
+Codex skill and helper CLI for analyzing Pangu-Coder / agentic RL training logs, with optional MLflow run correlation.
 
 This repository is a complete Codex skill folder: it contains `SKILL.md`,
 `agents/openai.yaml`, and the reusable analyzer script under `scripts/`.
@@ -42,8 +42,31 @@ Use this skill for ModelArts Timely/OpenHands SDK training logs that contain:
 - optional `training/global_step:N`, `LLM API error <code>`, and judge logs
 
 The current workflow is training-first. It summarizes repeated rollout pass
-counts by step and instance. Eval-step parsing is intentionally out of scope
-unless the skill instructions are updated later.
+counts by step and instance. When an MLflow experiment/run URL or run id is
+available, use MLflow as companion evidence for metric history, run params,
+tags, and artifacts while keeping the worker log as the source of truth for
+per-trajectory rewards. Eval-step parsing is intentionally out of scope unless
+the skill instructions are updated later.
+
+## Optional MLflow Companion Analysis
+
+This skill can be paired with an MLflow API access context when the user provides an MLflow URL, experiment id, run id, or ModelArts job context. The common local context path is:
+
+```text
+outputs\inspect-mlflow-api\SKILL.md
+```
+
+If that context is available, read it after `SKILL.md` and use read-only MLflow REST calls to fetch selected run metadata, params, tags, artifact pointers, and metric history. For internal IP hosts, retry proxy 504s with `curl.exe --noproxy "*"`.
+
+Recommended joint workflow:
+
+1. Generate the log report with `--include-errors`, `--pass-k-csv`, `--plot-output`, and `--report-html`.
+2. Identify the matching MLflow run from explicit run id, run name, job metadata, start time, or experiment search results.
+3. Pull only the metric histories needed for comparison, such as `timely/reward/mean`, `critic/rewards/mean`, pass-rate equivalents, loss/learning-rate/throughput, and error/abort/truncation counters.
+4. Align log steps with MLflow metric steps and timestamps; state offsets, missing steps, and whether a metric appears smoothed or cumulative.
+5. Summarize discrepancies between log-derived `reward_mean` / `C=0..C=8` and MLflow metrics, plus config context such as rollout count, max steps, dataset, model, and scaffold.
+
+If MLflow is unavailable or the matching run is ambiguous, produce the log-only report and call out the evidence gap.
 
 ## CLI Usage
 
@@ -134,7 +157,9 @@ When using this repository as a Codex skill:
 2. Prefer running `scripts/analyze_rl_log.py` instead of reimplementing parsing.
 3. For human review, request `--report-html`, `--pass-k-csv`, and
    `--plot-output` together.
-4. Do not treat `timely/reward/mean` as eval accuracy unless the log proves an
+4. If an MLflow URL/run is available, read the MLflow API context and compare
+   selected metric histories against the log-derived report.
+5. Do not treat `timely/reward/mean` as eval accuracy unless the log proves an
    eval phase.
-5. Do not infer reward from `exit_reason`; use final reward lines.
-6. Label partial or incomplete steps using the diagnostics in `rows`.
+6. Do not infer reward from `exit_reason`; use final reward lines.
+7. Label partial or incomplete steps using the diagnostics in `rows`.

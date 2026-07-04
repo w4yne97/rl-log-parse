@@ -41,6 +41,9 @@ TIMELY_INSTANCE_PATTERNS = (
     re.compile(r"'instance': '([^']+)'") ,
     re.compile(r"sample_id='([^']+)'") ,
 )
+TIMELY_REFINED_SAMPLE_RE = re.compile(
+    r"Refining training data of 'coder_black_box_wrapper' req_id='([^']+)' sample_id='([^']+)' done\."
+)
 LINE_TID_PATTERNS = (
     re.compile(r"trajectory_id[:=]'?([^, '}\]]+)"),
     re.compile(r"trajectory_id': '([^']+)'"),
@@ -728,6 +731,10 @@ def pass_k_distribution_rows_timely(log_path: Path, max_k: int = 8) -> list[dict
             pm = TIMELY_PROCESS_RE.search(line)
             if pm:
                 process_counts[(int(pm.group(1)), int(pm.group(2)), pm.group(3))] += 1
+
+            refined = TIMELY_REFINED_SAMPLE_RE.search(line)
+            if refined:
+                traj_to_instance[refined.group(1)] = refined.group(2)
 
             if "trajectory_id='" in line:
                 tm = TIMELY_TRAJ_RE.search(line)
